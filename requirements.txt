@@ -1,0 +1,17 @@
+# Kokoro TTS server 运行依赖（Python 3.12）
+# 建议：
+#   uv venv --python 3.12 .venv
+#   uv pip install --python .venv/bin/python -r requirements.txt
+#
+# 说明：kokoro-onnx 0.6.1 要求 Python <3.14；misaki 0.9.4 要求 Python <3.13。
+# 因此统一固定 Python 3.12，避免 d3180 旧 venv 的 Python 3.14 兼容问题。
+
+kokoro-onnx==0.6.1
+
+# 中文 G2P（misaki[zh] 会带入 cn2an / jieba / pypinyin / ordered-set 等）
+misaki[zh]==0.9.4
+
+# 英文 G2P（中英混读时由 misaki.en 使用）
+spacy==3.8.21
+num2words==0.5.14
+en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl

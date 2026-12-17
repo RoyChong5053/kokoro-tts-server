@@ -1,0 +1,38 @@
+[Unit]
+Description=Kokoro-82M-v1.1-zh TTS server (OpenAI-compatible, offline)
+Documentation=file:///mnt/sdcard/app/kokoro-tts-server/README.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+# SD 卡没挂上就别启动（否则 model 路径不存在）
+RequiresMountsFor=/mnt/sdcard
+
+[Service]
+Type=simple
+User=roychong
+Group=roychong
+WorkingDirectory=/mnt/sdcard/app/kokoro-tts-server
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=2
+ExecStart=/mnt/sdcard/app/kokoro-tts-server/venv/bin/python \
+    /mnt/sdcard/app/kokoro-tts-server/koko_server.py \
+    -p 11438 \
+    --threads 2 \
+    --jobs-keep 30
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+# 这是个长跑的后台服务，别跟前台的推理服务抢 CPU
+Nice=10
+CPUWeight=50
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+# ORT 峰值约 1.1GB；给个软上限，超出会先回收而不是直接 OOM 杀掉
+MemoryHigh=2048M
+
+StandardOutput=append:/mnt/sdcard/app/kokoro-tts-server/log/server.log
+StandardError=append:/mnt/sdcard/app/kokoro-tts-server/log/server.log
+
+[Install]
+WantedBy=multi-user.target

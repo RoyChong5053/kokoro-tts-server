@@ -1,0 +1,22 @@
+# Python 虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# 运行产物 / 日志 / 任务输出
+log/
+out/
+voice_probe/
+*.log
+*.part
+
+# 模型大文件（用 fetch_models.sh 下载；config.json 保留在仓库）
+models/*.onnx
+models/*.bin
+
+# 本地覆盖与临时文件
+.env
+.DS_Store
+*.swp
+*~

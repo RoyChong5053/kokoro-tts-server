@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kokoro TTS Lab</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>Kokoro TTS Lab</h1>
+    <span class="sub">v1.1-zh · 本地离线 API / WebUI 测试台</span>
+  </div>
+  <div class="status" id="status-bar">
+    <span class="badge loading" id="status-pill">加载中…</span>
+    <span class="meta" id="status-meta"></span>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <section class="card">
+      <h2>声线</h2>
+      <div class="segmented" id="voice-mode-switch">
+        <label><input type="radio" name="voice-mode" value="single" checked> 单声线</label>
+        <label><input type="radio" name="voice-mode" value="blend"> 混合</label>
+      </div>
+
+      <div id="voice-single-panel">
+        <div class="row two">
+          <input id="voice-search" type="search" placeholder="搜索 zf_043 / zm_009">
+          <select id="voice-gender">
+            <option value="">全部</option>
+            <option value="Female">女声</option>
+            <option value="Male">男声</option>
+            <option value="zh-CN">中文</option>
+            <option value="en-US">英文</option>
+          </select>
+        </div>
+        <select id="voice-single" size="10" aria-label="声线列表"></select>
+        <div class="chips" id="voice-presets"></div>
+      </div>
+
+      <div id="voice-blend-panel" hidden>
+        <div id="blend-list" class="blend-list"></div>
+        <div class="row two">
+          <select id="blend-add-select" aria-label="添加混合声线"></select>
+          <button id="blend-add-btn" class="btn small" type="button">添加</button>
+        </div>
+        <div class="hint" id="blend-preview"></div>
+        <div class="hint">权重会自动归一化；支持任意多个声线。</div>
+      </div>
+
+      <div class="hint voice-current">当前 voice: <code id="voice-current">-</code></div>
+    </section>
+
+    <section class="card">
+      <h2>合成参数</h2>
+
+      <label class="field">
+        <span>语速 <b id="speed-label">1.00</b></span>
+        <div class="row">
+          <input id="speed-range" type="range" min="0.5" max="2" step="0.01" value="1">
+          <input id="speed-num" type="number" min="0.5" max="2" step="0.01" value="1">
+        </div>
+      </label>
+
+      <label class="field">
+        <span>输出格式</span>
+        <select id="format">
+          <option value="pcm">pcm（裸 PCM，前端自动转 WAV 试听）</option>
+          <option value="wav">wav</option>
+          <option value="mp3">mp3</option>
+          <option value="opus">opus</option>
+          <option value="aac">aac</option>
+          <option value="flac">flac</option>
+        </select>
+      </label>
+
+      <div class="grid2">
+        <label class="field">
+          <span>句末停顿 (s)</span>
+          <input id="sentence-pause" type="number" min="0" max="2" step="0.01" value="0.25">
+        </label>
+        <label class="field">
+          <span>逗号停顿 (s)</span>
+          <input id="clause-pause" type="number" min="0" max="2" step="0.01" value="0.1">
+        </label>
+      </div>
+
+      <div class="grid2">
+        <label class="field">
+          <span>chunk（0=510）</span>
+          <input id="chunk" type="number" min="0" max="510" step="1" value="0">
+        </label>
+        <label class="field">
+          <span>API Key（可选）</span>
+          <input id="api-key" type="password" autocomplete="off" placeholder="Bearer key">
+        </label>
+      </div>
+
+      <div class="checks">
+        <label><input type="checkbox" id="continuous"> continuous（滑动窗口）</label>
+        <label><input type="checkbox" id="trim" checked> trim（去首尾静音）</label>
+        <label><input type="checkbox" id="uniform-style"> uniform_style（统一风格行）</label>
+      </div>
+
+      <div class="hint" id="limits-info"></div>
+    </section>
+  </aside>
+
+  <section class="main">
+    <nav class="tabs" id="tabs">
+      <button type="button" data-tab="single" class="active">单句合成</button>
+      <button type="button" data-tab="timings">时间轴 KTV</button>
+      <button type="button" data-tab="jobs">长文任务</button>
+      <button type="button" data-tab="batch">批量测试</button>
+    </nav>
+
+    <!-- 单句合成 -->
+    <div id="tab-single" class="tab active">
+      <div class="card">
+        <div class="row between">
+          <h2>文本</h2>
+          <span class="hint" id="single-count">0 字</span>
+        </div>
+        <textarea id="text-single" rows="5">你好，世界。今天天气真好呀！</textarea>
+        <div class="chips sample-chips" data-target="text-single"></div>
+        <div class="actions">
+          <button id="btn-speak" class="btn primary" type="button">合成并播放</button>
+          <button id="btn-stream" class="btn" type="button">流式播放</button>
+          <button id="btn-stop-stream" class="btn danger" type="button" disabled>停止流式</button>
+          <span class="hint" id="speak-status"></span>
+        </div>
+        <div id="speak-result" class="result" hidden>
+          <audio id="player-single" controls></audio>
+          <div class="meta" id="speak-meta"></div>
+          <div class="actions">
+            <a id="download-single" class="btn small" download>下载音频</a>
+            <button id="btn-replay-single" class="btn small" type="button">重播</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>最近合成</h2>
+        <div id="history" class="history"><div class="hint">还没有记录</div></div>
+      </div>
+    </div>
+
+    <!-- 时间轴 KTV -->
+    <div id="tab-timings" class="tab">
+      <div class="card">
+        <div class="row between">
+          <h2>文本</h2>
+          <span class="hint" id="timings-count">0 字</span>
+        </div>
+        <textarea id="text-timings" rows="4">你好，世界。今天天气真好呀！</textarea>
+        <div class="chips sample-chips" data-target="text-timings"></div>
+        <div class="actions">
+          <button id="btn-timings" class="btn primary" type="button">生成时间轴并播放</button>
+          <span class="hint" id="timings-status"></span>
+        </div>
+        <div id="timings-result" class="result" hidden>
+          <audio id="player-timings" controls></audio>
+          <div class="meta" id="timings-meta"></div>
+          <div class="actions">
+            <a id="download-timings" class="btn small" download="timings.wav">下载 WAV</a>
+          </div>
+          <div class="ktv">
+            <h3>词级时间轴</h3>
+            <div id="ktv-words" class="ktv-line"></div>
+            <h3>字级时间轴</h3>
+            <div id="ktv-chars" class="ktv-line"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 长文任务 -->
+    <div id="tab-jobs" class="tab">
+      <div class="card">
+        <div class="row between">
+          <h2>长文任务</h2>
+          <span class="hint" id="jobs-count">0 字</span>
+        </div>
+        <textarea id="text-jobs" rows="7">千里之行，始于足下。这是本地部署的中文语音合成测试，用来验证长文任务队列、进度轮询和多批时间轴。</textarea>
+        <div class="chips sample-chips" data-target="text-jobs"></div>
+        <div class="actions">
+          <label class="inline-check"><input type="checkbox" id="job-timings" checked> 生成 timings</label>
+          <button id="btn-job-submit" class="btn primary" type="button">提交任务</button>
+          <button id="btn-job-refresh" class="btn" type="button">刷新列表</button>
+          <span class="hint" id="job-status"></span>
+        </div>
+        <div id="job-current" class="job-current" hidden>
+          <div class="row between"><b id="job-current-id"></b><span id="job-current-status"></span></div>
+          <progress id="job-progress" max="100" value="0"></progress>
+          <div class="meta" id="job-current-meta"></div>
+          <div class="actions" id="job-current-actions"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>任务列表</h2>
+        <div id="job-list" class="job-list"><div class="hint">暂无任务</div></div>
+      </div>
+    </div>
+
+    <!-- 批量测试 -->
+    <div id="tab-batch" class="tab">
+      <div class="card">
+        <div class="row between">
+          <h2>测试文本</h2>
+          <span class="hint" id="batch-count-text">0 字</span>
+        </div>
+        <textarea id="text-batch" rows="4">你好，世界。今天天气真好呀！</textarea>
+        <div class="chips sample-chips" data-target="text-batch"></div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <h2>批量声线 <span class="hint" id="batch-count">已选 0 个</span></h2>
+          <div class="chips">
+            <button type="button" class="btn tiny" id="batch-all">全选</button>
+            <button type="button" class="btn tiny" id="batch-none">清空</button>
+            <button type="button" class="btn tiny" id="batch-female">仅女声</button>
+            <button type="button" class="btn tiny" id="batch-male">仅男声</button>
+          </div>
+        </div>
+        <input id="batch-voice-search" type="search" placeholder="搜索声线…">
+        <div id="batch-voices" class="voice-grid"></div>
+        <div class="row two" style="margin-top:12px">
+          <label class="field">
+            <span>语速列表（逗号分隔）</span>
+            <input id="batch-speeds" type="text" value="1.0,1.33" placeholder="0.8,1.0,1.33,1.6">
+          </label>
+          <label class="field">
+            <span>说明</span>
+            <div class="hint">批量测试使用左侧的格式/停顿/trim/continuous/uniform_style；语速由这里覆盖。</div>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="btn-batch-run" class="btn primary" type="button">开始批量测试</button>
+          <button id="btn-batch-stop" class="btn danger" type="button" disabled>停止</button>
+          <button id="btn-batch-export" class="btn" type="button" disabled>导出 report.json</button>
+          <span class="hint" id="batch-status"></span>
+        </div>
+        <progress id="batch-progress" max="100" value="0"></progress>
+      </div>
+
+      <div class="card">
+        <h2>结果</h2>
+        <div class="table-wrap">
+          <table id="batch-table">
+            <thead>
+              <tr>
+                <th>#</th><th>声线</th><th>语速</th><th>状态</th>
+                <th>音频(s)</th><th>耗时(s)</th><th>RTF</th><th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="batch-body">
+              <tr><td colspan="8" class="hint">还没有批量结果</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="/ui/app.js"></script>
+</body>
+</html>
