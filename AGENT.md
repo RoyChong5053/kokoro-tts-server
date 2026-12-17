@@ -1,8 +1,8 @@
 # AGENT.md — 开发记录与后续高可用规划
 
-本文档记录 `~/app/kokoro-tts-server` 本轮改造的开发流程、当前架构与验证方式，
-以及下一阶段接入 m64 的 one-api、多设备（Termux/其他电脑）按 chunk 分流的高可用规划。
-**规划部分尚未实现**，落地时请更新本文档。
+本文档记录 `~/app/kokoro-tts-server` 本轮改造的开发流程、当前架构、验证方式，
+以及 2026-12-17 已落地的多设备部署知识（modeldeck + one-api + 手机 App 接入）。
+原第 4 节的 broker 规划为历史方案，实际落地方式与踩坑见第 5 节。
 
 ---
 
@@ -129,8 +129,9 @@ koko_server.py (:11438)
 
 ## 4. 后续规划：m64 one-api + 多设备按 chunk 分流
 
-> 状态：**规划，未实现**。m64 上已部署 one-api；接入前先检查其版本、渠道配置、
-> 是否支持自定义 TTS 路径/超时，以及 m64 与各设备之间的网络连通方式。
+> 状态：**历史规划（broker 方案未采用）**。实际落地是「手机 App 按 chunk 请求 →
+> m64 one-api 多渠道分流 → 各设备 modeldeck → koko_server」，多设备部署与实测知识见第 5 节。
+> 原规划中关于整次请求粒度、broker 拆分/拼接的讨论仍可作为后续演进参考。
 
 ### 4.1 目标
 
@@ -260,3 +261,188 @@ DELETE /internal/workers/{id}     摘除设备
 - [ ] 各 worker 硬件/模型文件一致性（sha256）、Python 3.12 环境可运行
 - [ ] one-api/ broker / worker 的 API Key 管理与日志脱敏
 - [ ] 长文任务超时（现有 DeskSpirit 1500s）与 one-api 请求超时对齐
+
+---
+
+## 5. 多设备部署知识（2026-12-17 已落地）
+
+### 5.1 实际架构与请求链路
+
+```
+手机听书 App（按 80 字 chunk 并发预取 2 路）
+  │ OpenAI 兼容 /v1/audio/speech（不发送 speed，本地播放端变速）
+  ▼
+m64 one-api :3000（统一 API Key / 渠道分流 / 日志）
+  │ 每个 chunk 一次 HTTP 请求；priority 分层 + 同层 weight 随机
+  ▼
+各设备 modeldeck :12688（entries.yaml 管理子进程 TTL/健康检查）
+  │ 仅监听 127.0.0.1，由 modeldeck 拉起/复用
+  ▼
+koko_server.py（单进程串行推理，fp32 模型，统一参数）
+```
+
+- 不做 EPUB/PDF/CLI；服务保持纯 API；继续用 `~/app/kokoro-tts-server`。
+- 各设备统一合成参数：`--speed 1.0 --voice zf_043 --uniform-style`。
+  手机 App 不发送 `speed`（one-api / 某些 TTS 会 400），语速在 App 本地 AudioPlayer 处理；
+  默认语速不一致会导致逐 chunk 变调/变速。
+- 模型统一用 fp32：int8 在旧 onnxruntime 上报 `ConvInteger(10)` 未实现
+  （`Could not find an implementation for ConvInteger`），不要启用 int8。
+
+### 5.2 设备清单（2026-12-17 实测）
+
+| 设备 | 角色 / 系统 | modeldeck 地址 | one-api channel | priority / weight | 11435/koko 端口 | 线程 | 实测 76~84 字耗时 |
+|---|---|---|---|---|---|---|---|
+| 本机 LOQ | x86_64 主力 | `http://192.168.10.1:12688` | 80 `TTS-LOQ` | 2 / 1 | 11440 | 2 | ~6–10s |
+| m64 | x86_64（也跑 one-api） | `http://192.168.10.2:12688` | 81 `TTS-M64` | 1 / 1 | 11440 | 2 | ~52s |
+| d3180 | x86_64 Celeron N3060 2核 | `http://192.168.100.38:12688` | 82 `TTS-D3180` | 1 / 1 | 11438 | 2 | ~90–140s |
+| gt20 | Termux 8核 | `http://192.168.100.242:12688` | 83 `TTS-GT20` | 2 / 1 | 11435 | 4 | ~11–19s（并发时偶到 25s） |
+| lgv35 | Termux 6核 | `http://192.168.100.252:12688` | 84 `TTS-LGV35` | 1 / 1 | 11435 | 4 | ~44s |
+| mate10 | Termux uid u0_a206 | `http://192.168.100.22:12688` | 85 `TTS-MATE10` | 1 / 1 | 11435 | 4 | ~44s（冷启动 21s） |
+
+- **分流策略**：快节点 80/83 `priority=2` 主用；慢节点 81/82/84/85 `priority=1` 作为
+  fallback（快节点都不可用/被排除时才命中）。原因：慢节点单块 44–140s 远超一块音频
+  15–20s 的播放时长，同优先级随机命中必然导致 App 缓冲耗尽停播。
+- one-api 选择逻辑：先在最高 priority 层内按 weight 随机；失败重试时排除已失败渠道，
+  再取剩余渠道中的最高 priority 层，层级内按 weight 随机。
+- 维护时避免在手机播放中重启 one-api：在途请求会 `unexpected end of stream`，App 会
+  显示朗读失败，重新点 ▶ 可续播（已合成 chunk 有磁盘缓存）。
+
+### 5.3 modeldeck 部署模板
+
+每个设备一个 `~/LLM/kokoro-tts.sh`（Termux 路径为
+`/data/data/com.termux/files/home/...`；executable 权限 + 必要时 chcon）：
+
+```bash
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+cd /data/data/com.termux/files/home/kokoro-tts-server
+export PYTHONUNBUFFERED=1
+exec ./venv/bin/python koko_server.py \
+    --host 127.0.0.1 -p 11435 --threads 4 --jobs-keep 30 \
+    --speed 1.0 --voice zf_043 --uniform-style "$@"
+```
+
+x86 设备把解释器换成对应 venv/系统 python 与端口（本机 11440，d3180 11438，m64 11440）。
+`entries.yaml` 追加（先备份 `.bak-<日期>`）：
+
+```yaml
+    - id: kokoro-tts
+      name: Kokoro 82M TTS
+      aliases: [tts, speech, kokoro, kokoro-tts, kokoro-82m-v1.1-zh, tts-1]
+      script: /data/data/com.termux/files/home/LLM/kokoro-tts.sh
+      mode: server
+      host: 127.0.0.1
+      port: 11435
+      ready:
+        type: http
+        path: /healthz
+        pattern: '"status": "ok"'
+        timeout: 600
+      placement: cpu
+      ttl: 120
+      tags: [tts, speech]
+```
+
+- modeldeck 即使 `entries.yaml` 里 `token: ""`，调用仍需
+  `Authorization: Bearer <本机 ~/modeldeck/.env 的 DECK_TOKEN>`；不要把 token 写进日志/回复。
+- 新版本支持 `POST /api/config/reload`（返回 `reloaded:true`）热加载；m64 旧版没有该路由，
+  需 `systemctl --user restart modeldeck`（并在 `/v1/models` 确认出现 `kokoro-tts`）。
+- 验证：`/healthz` 返回 `status ok`，经 modeldeck `/v1/audio/speech` 返回 200 且
+  `Content-Type: audio/pcm;rate=24000;channels=1`（可写 `$HOME/...pcm`，Termux 没有 `/tmp`，
+  临时文件用 `$HOME/` 或 `$PREFIX/tmp/`）。
+
+### 5.4 Termux / 设备环境坑
+
+- **Python/venv**：Termux 系统 Python 3.14；在设备上用
+  `python3 -m venv --system-site-packages venv`，再从 gt20/lgv35 拷贝
+  `venv/lib/python3.14/site-packages`（约 47 项/202MB）即可运行
+  `kokoro_onnx 0.6.1` / `misaki 0.9.4`；系统包提供 `onnxruntime`（1.31/1.32）。
+  本机则用 `uv venv --python 3.12 .venv` + `requirements.txt`。
+- **espeak**：Termux 需要 `pkg install -y espeak`（提供 `espeak`/`espeak-ng`）；
+  lgv35 的默认 apt 源异常时切到 `ro.mirror.flokinet.net`（备份 sources.list.bak-20261217）。
+- **ffmpeg 可选**：`koko_server.py` 启动时找不到 ffmpeg 只 warning，裸 PCM 同步合成正常；
+  mp3/opus/aac/wav/flac 等非 PCM 格式与 `/v1/audio/jobs` 返回 503（`unavailable_error`）。
+  手机听书走裸 PCM，因此 Termux 无 ffmpeg 也能部署。`test_webui_api.sh` 23 项全过；
+  无 ffmpeg 模式用 `--ffmpeg /nonexistent/ffmpeg` 验证过 PCM 200 / mp3+jobs 503。
+- **SELinux**：lgv35 的 ssh shell 是 magisk 上下文，新建文件缺少 app data categories，
+  modeldeck（untrusted_app 上下文）无法读取/执行，需：
+  `chcon -R u:object_r:app_data_file:s0:c185,c256,c512,c768 ~/kokoro-tts-server ~/LLM/kokoro-tts.sh ~/.config/modeldeck`
+  （类别按设备 uid 调整）。mate10 ssh 与 modeldeck 同为
+  `u:r:untrusted_app_27:s0:c206,c256,c512,c768`，无需 chcon。
+- **mate10**：`pkg upgrade` 修复 onnxruntime 后曾导致 Termux sshd 连接 reset；
+  重启 sshd/设备后恢复。设备 IP 可由 `ip -4 addr` 确认（当前 192.168.100.22）。
+
+### 5.5 one-api 运维要点（m64）
+
+- 路径：`~/app/one-api`（Laisky fork），DB `data/one-api.db`，环境文件 `.env`
+  （备份 `.env.bak-20261217-kokoro`）。
+- `RELAY_TIMEOUT` 由 120 调到 **300**（one-api 音频转发只读全局 RelayTimeout）。
+  修改后 `sudo -n systemctl restart one-api`，等约 5–8s `/api/status` 返回 200；
+  日志 `journalctl -u one-api`。
+- 音频 channel 规范（80–85 相同）：
+  - `type=50`、`models="kokoro-tts,kokoro"`、`model_mapping={"kokoro":"kokoro-tts"}`
+  - `config` JSON：`{"auth_type":"personal_access_token","api_format":"chat_completion","supported_endpoints":["audio_speech"],"local_model":true}`
+  - `local_model:true`：本地模型失败不会被 one-api 自动停用，必须依靠 priority/健康探测。
+  - channel 的 `key` 必须是对应设备的 modeldeck DECK_TOKEN（各设备不同），不能复用别的设备 key。
+- `SYNC_FREQUENCY` 默认 **120s**：直接改 SQLite 的 weight/priority 后需等 2 分钟或
+  （暂停手机播放后）重启 one-api 才生效；改完用非敏感查询确认。
+- 管理 API：`Authorization: Bearer <users.id=1 的 access_token>`；
+  `POST /api/channel/` 新增、`PUT /api/channel/` 更新（**PUT 响应会回显 key，输出务必过滤**）、
+  `GET /api/channel/test/:id` 对 kokoro 会请求 `/v1/chat/completions`，返回
+  “未找到路径: /v1/chat/completions” 表示鉴权/连通通过（不是失败）。
+- 安全查询：**禁止 `select * from channels`**（含 key）；只查
+  `id,name,type,status,priority,weight,base_url,models,model_mapping,group,config,used_quota`。
+  `logs` 表字段是 `model_name`（不是 `model`），常用
+  `select id,channel_id,model_name,type,elapsed_time,created_at from logs where id>... order by id;`
+- 已修安全/功能问题：`relay/controller/audio.go` 不再透传上游 `Set-Cookie`
+  （避免泄露 modeldeck 会话），commit `1ee5e75e` 已 push；旧二进制备份
+  `build/bin/one-api.bak-20261217-kokoro`。
+- 故障转移已实测：占用 lgv35 11435 端口模拟失败时 one-api 收到 502 后自动重试其他 channel，
+  8/8 客户端请求最终 200；清理占位后恢复。
+
+### 5.6 手机 App（audio-book-tts）缓冲与接入知识
+
+- profile：`one-api-kokoro`，base 为 m64 one-api 的 Tailscale 地址
+  `http://100.116.75.51:3000/v1`，model `kokoro-tts`，voice `zf_043`；
+  局域网直连 `http://192.168.10.2:3000`。App 按 `base+model+voice+文本` 缓存音频
+  （磁盘 `Android/media/com.roychong.audiobook/books/<bookId>/chunks/`）。
+- 旧版停播根因：单预取线程串行 + 播放通道只提前 1 块；慢设备（44–140s/块）随机命中后
+  堵住后续全部预取，而一块音频仅约 15–20s，缓冲耗尽即停。
+- 已实现（commit `2966a7d` 已 push）：
+  - `ReadingController.kt`：2 个并行预取 worker（`nextFetch` 分配，`completed` 集合推进
+    连续 `synthIndex`，预取窗口 `plannedBufferMs` 计入在途估算）；播放通道提前垫最多
+    4 块/45s；每块最多 3 次尝试（退避 600ms）；watchdog 兜底取消 + 换 channel 重试
+    （urgent 45s+300ms/字，约 69s@80 字；relaxed 90s+350ms/字，约 118s@80 字）；
+    所有在途 canceller 统一取消。
+  - `TtsClient.kt`：`Canceller.isCancelled`，取消后不触发传输层自动重试。
+- 构建/安装：`./gradlew :app:assembleDebug`，APK 在
+  `app/build/outputs/apk/debug/app-debug.apk`。本机 Gradle 默认用
+  `~/.android/debug.keystore`，但手机已装版本用 `~/.config/.android/debug.keystore`
+  （SHA256 `480ad94f...`），直接 `adb install -r` 会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`；
+  需用 apksigner 以旧 keystore 重签（`--ks ~/.config/.android/debug.keystore --ks-pass pass:android
+  --key-pass pass:android --ks-key-alias androiddebugkey`）再 `adb install -r`，可保留书库/prefs。
+- 实测验收（第九章新文本）：播放进度 8/275→27/275 连续前进，无缓冲/失败提示；
+  25 个请求只命中 80（16 次，均 7.4s，max 12s）与 83（9 次，均 15.0s，max 25s）；
+  logcat `ReadingController` 无 hedge/失败日志。
+- 排查命令：`adb logcat -d | grep -E "ReadingController|AudioPlayer|TtsClient"`；
+  勿直接打印手机 prefs（含 API key）。
+
+### 5.7 验证与提交记录
+
+```bash
+cd ~/app/kokoro-tts-server
+.venv/bin/python -m py_compile koko_server.py
+./test_webui_api.sh                       # ALL 23 CHECKS PASSED
+BASE_URL=http://127.0.0.1:<port> ./test_webui_api.sh
+
+# 无 ffmpeg 模式（Termux 设备等价场景）
+.venv/bin/python koko_server.py -p 11995 --ffmpeg /nonexistent/ffmpeg
+# PCM 200；response_format=mp3 503；/v1/audio/jobs 503
+```
+
+- `kokoro-tts-server`：`7dfdfb8`（ffmpeg 可选）已 push。
+- `one-api`（m64）：`1ee5e75e`（音频响应过滤 Set-Cookie）已 push。
+- `audio-book-tts`：`2966a7d`（并行预取/缓冲/重试）已 push。
+- 计划与实测流水：`/tmp/opencode/tts-ha-plan.md`（临时文件，部署事实以本文档为准）。
+- 安全红线：不打印/写入 `~/.git-credentials`、one-api key/token、modeldeck DECK_TOKEN、
+  手机 prefs 里的 API key；不 `select * from channels`。
