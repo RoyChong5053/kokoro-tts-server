@@ -446,3 +446,42 @@ BASE_URL=http://127.0.0.1:<port> ./test_webui_api.sh
 - 计划与实测流水：`/tmp/opencode/tts-ha-plan.md`（临时文件，部署事实以本文档为准）。
 - 安全红线：不打印/写入 `~/.git-credentials`、one-api key/token、modeldeck DECK_TOKEN、
   手机 prefs 里的 API key；不 `select * from channels`。
+
+### 5.8 音频格式压缩：Opus 32k（2026-12-17 已实施）
+
+**动机**：默认裸 PCM16 24 kHz 单声道 = 48 KB/s（384 kbps），一个 80 字块约 700 KB，
+10 小时的书约 1.6 GB。App 已有永久 chunk 缓存，只有首次听新文本走网络。
+
+**服务端能力**：`koko_server.py` 已有 `response_format` / `format` 参数，支持
+`pcm / wav / mp3 / opus / aac / flac`，由 ffmpeg 转码（`opus` 固定 `-ar 48000 -b:a 32k`，
+Content-Type `audio/ogg`）。缺 ffmpeg 时非 PCM 返回 503。
+- 2026-12-17 已确认 6 台设备全部有 ffmpeg + libopus/libmp3lame/aac/flac；
+  **lgv35 原先没有 ffmpeg**，且 `pkg install -y ffmpeg` 后 `ffmpeg` 报缺 `libssl.so.4`
+  （openssl 3.6.5，需 4.1.1）与 `libjxl.so.0.13`。修复方法：Termux 非交互处理 conffile
+  `export DEBIAN_FRONTEND=noninteractive; pkg install -y -o Dpkg::Options::="--force-confold" openssl`,
+  再 `pkg install -y --reinstall libjxl`，最后 `dpkg --configure -a`；验证
+  `ffmpeg -encoders | grep libopus`。
+- one-api `relay/controller/audio.go` 用 `common.GetRequestBody` 取原始 body 再转发，
+  **请求体里的 `response_format` 会原样透传**到 modeldeck → koko_server，无需改 one-api。
+- 实测同一段 8.2s 语音：PCM 约 393 KB，Opus 32k 约 32 KB（~12×）；App 实际缓存块
+  52–70 KB（对应 15–20s PCM 约 700–960 KB）。
+
+**手机 App（commit `7ba6a1d`，`~/mycode/audio-book-tts`，已 push）**：
+- 设置 → 音频格式（`TtsFormat`: AUTO/OPUS/FLAC/MP3/AAC，保存在 `tts_format`，
+  默认 AUTO 不带参数）；手机 profile `one-api-kokoro` 已选 **Opus 32k**。
+- `TtsClient` 在非空时给请求体加 `"response_format": <format>`。
+- 新增 `tts/AudioDecode.kt`：把压缩块写临时文件 → `MediaExtractor` + `MediaCodec`
+  解码为 PCM16 单声道 → 48 kHz 降采样到 24 kHz（相邻两采样取平均），与原有 24 kHz
+  PCM 缓存保持同采样率，避免相邻块切换 AudioTrack 采样率导致重建/中断。
+  - 坑：`dequeueInputBuffer/dequeueOutputBuffer` 的 timeout 不要用 10ms——Ogg Opus
+    一包 20ms，每个包白等 10ms 会让 8s 音频解码拖到 11s；改成 0 超时 + 无进展时
+    `Thread.yield()` 后约 0.7–2.1s/块（旧手机 MediaCodec 每包 binder 开销为主）。
+- `ReadingController` 在 `fetchChunk` / `getCached` 统一经 `playableEntry()` 解码；
+  磁盘缓存仍存压缩原始字节（chunkKey 未改，旧 PCM 缓存与新 Opus 缓存可共存，
+  `contentType` 自描述）；`decodedCache` LRU(16) 复用已解码 PCM，避免预取线程
+  （算时长）与播放线程重复解码。
+- 实测（第十章新文本 341 字）：进度 4/341→49/341 连续前进，无“缓冲中/合成中/朗读失败”；
+  12 个 one-api 请求仍只命中 channel 80/83；logcat 无 ReadingController 失败日志；
+  暂停再续播可从缓存恢复（首块解码约 1–2s 后起播）。
+- 提示：`AudioDecode` 的 `Media Quality Service not found` 是系统 MediaCodec 的
+  benign 日志；每次解码会打一条 `I AudioDecode: decoded ... in ...ms` 便于排查。
