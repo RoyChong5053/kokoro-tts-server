@@ -485,3 +485,46 @@ Content-Type `audio/ogg`）。缺 ffmpeg 时非 PCM 返回 503。
   暂停再续播可从缓存恢复（首块解码约 1–2s 后起播）。
 - 提示：`AudioDecode` 的 `Media Quality Service not found` 是系统 MediaCodec 的
   benign 日志；每次解码会打一条 `I AudioDecode: decoded ... in ...ms` 便于排查。
+
+### 5.9 预取/慢设备缓冲策略重构（2026-12-17，commit `a5ab94d`）
+
+**背景**：手动关掉快 channel（80/83 置 status=2）让慢设备扛时，旧版 App 会因
+watchdog hedge 超时主动 `disconnect()` 慢请求（报 `Socket closed`）、重试 3 次后
+`朗读失败`；而且预取只在点播放后才启动，暂停就取消，30 分钟预读形同虚设。
+
+**新行为（`~/mycode/audio-book-tts`，已 push）**：
+- **删除 hedge/watchdog 强制取消**：慢请求只受 HTTP 连接自身影响，不再被 App 定时掐断；
+  `timeoutFor` 下限提到 600s（封顶 1800s），超时也只会走自动重试而非报错。
+- **无限重试**：`fetchChunkWithRetry` 对超时、`Socket closed`、HTTP 408/409/429/5xx
+  等无限退避重试（1s 起线性增至 10s），并置 `s.trouble=true` 供 UI 提示“可能算力不足或
+  网络问题”；只有未配置或 HTTP 4xx（除 408/409/429）等配置错误才 `fail()` 报错。
+- **打开书籍即后台预取**：`createSession()` 在 `openBook`/`moveTo` 时就创建并启动
+  3 个预取线程（`PREFETCH_THREADS=3`），即使没按播放也按 `preloadMinutes()`（1–60，
+  手机现设 30 分钟）填缓存；手动暂停只停播放线程/扬声器，**预取会话保留继续填充**；
+  `stop()`（通知栏停止）/换书/切章/`release()` 才取消会话。
+- **预取不再解码**：预取阶段只检查/落盘原始压缩字节，时长用 Opus 码率换算
+  （bytes/4 ms，32kbps≈4000B/s）或字数估算；真正喂给扬声器前才 `AudioDecode` 解码并
+  用实际时长修正（避免打开书就把 30 分钟缓存全部解码一遍）。
+- **缓冲不足自动暂停/恢复**：`AudioPlayer.Speaker` 在真正 underrun 时先
+  `report(force=true)` 对齐播放头，再回调 `onBuffering(true)`；`ReadingController`
+  进入 `buffering` 状态：停扬声器/播放线程但保留预取，弹出全屏缓冲提示（呼吸灯动画），
+  等待 `bufferAheadMs >= min(5 分钟, preloadTarget)` 或剩余全部就绪
+  （`resumeThresholdMs()`，下限 30s）后**自动从断点续播**；不报错、不杀请求。
+  等待期间用户可点“暂停等待”（`pause()`）取消自动恢复但预取继续。
+- **UI**：`PlayerState` 新增 `prefetching / retrying / resumeTargetMs`；ReaderActivity
+  播放前/暂停时用 `tvStatus` 以主题 accent 色显示“缓冲中… 已预读 mm:ss / 目标”并做
+  1.8s 呼吸 alpha 动画；`preloading`（按播放后等首块）与 `buffering`（自动暂停等缓冲）
+  用全屏遮罩（`overlayPreload` + `overlayContent` 呼吸动画、ProgressBar），文案区分
+  “正在缓冲…准备就绪后自动开始”/“缓冲中…播放已暂停 已缓冲 x/5:00 + 算力/网络提示”，
+  按钮文案“取消”/“暂停等待”。
+- **实测（手机，80/83 已手动 status=2，仅 81/84/85 慢设备在扛）**：
+  - 打开书籍未按播放：`tvStatus` 显示“缓冲中… 已预读 0:01 / 30:00”（呼吸动画）；
+    one-api 日志只命中 channel 81/84/85，单块 58–85s（偶到 123s）。
+  - 点播放：遮罩显示“正在缓冲… 已缓冲 0:01 / 30:00 准备就绪后自动开始播放”，
+    首块约 62s 就绪后开始播放，进度连续到 276/341。
+  - 慢设备跟不上再次见底：**未报错**，自动弹出“缓冲中… 播放已暂停 已缓冲 0:00 / 5:00
+    正在预读后面的内容，达到目标后自动继续播放”，缓冲继续涨到 0:47 / 5:00。
+  - 点“暂停等待”：遮罩消失，回到“缓冲中… 已预读 0:47 / 30:00”静默预读；
+    force-stop App 后 one-api 不再新增请求。
+- 注意：手机设置里的预读取是 30 分钟；缓冲暂停后的自动恢复目标是 5 分钟（可在
+  `ReadingController.RESUME_BUFFER_MS` 调整），若 preload 设得小于 5 分钟则按 preload 目标。
