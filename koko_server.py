@@ -177,6 +177,10 @@ def parse_chunk(value) -> int | None:
     return chunk
 
 
+def ffmpeg_available(ffmpeg: str) -> bool:
+    return bool((ffmpeg and os.path.exists(ffmpeg)) or shutil.which(ffmpeg))
+
+
 def pick_format(body_or_value) -> str:
     """DeskSpirit 不发 response_format → 默认裸 PCM。"""
     if isinstance(body_or_value, dict):
@@ -1210,6 +1214,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_speech(self):
         params = self._parse_speech_body(_cfg.max_sync_chars)
+        if params["format"] != "pcm" and not ffmpeg_available(_cfg.ffmpeg):
+            return self._error(503, "服务器未安装 ffmpeg，仅支持 pcm 格式", "unavailable_error")
         global _inflight
         with _inflight_lock:
             _inflight += 1
@@ -1324,6 +1330,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(503, "队列已满（%d），请稍后重试" % _jobs.pending,
                                "unavailable_error")
         requested = body.get("response_format") or body.get("format")
+        if not ffmpeg_available(_cfg.ffmpeg):
+            return self._error(503, "服务器未安装 ffmpeg，长文任务不可用", "unavailable_error")
         voice, voice_label = _engine.resolve_voice_spec(str(body.get("voice") or ""))
         chunk_in = body.get("chunk")
         if chunk_in in (None, "", 0, "0"):
@@ -1491,9 +1499,9 @@ def main(argv=None) -> int:
         if not os.path.exists(path):
             log.error("找不到%s：%s", what, path)
             return 1
-    if not (os.path.exists(_cfg.ffmpeg) or shutil.which(_cfg.ffmpeg)):
-        log.error("找不到 ffmpeg（%s）", _cfg.ffmpeg)
-        return 1
+    if not ffmpeg_available(_cfg.ffmpeg):
+        log.warning("找不到 ffmpeg（%s），仅支持裸 PCM 同步合成；mp3 等格式与长文任务不可用",
+                    _cfg.ffmpeg)
 
     httpd = ThreadingHTTPServer((_cfg.host, _cfg.port), Handler)
     httpd.daemon_threads = True

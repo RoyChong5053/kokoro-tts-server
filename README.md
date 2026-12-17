@@ -19,6 +19,9 @@ OpenAI 兼容的**离线**中文语音合成服务（纯 API 服务），附带�
 > ⚠️ 本机系统 Python 3.14 与依赖不兼容（`kokoro-onnx 0.6.1` 要求 `<3.14`，
 > `misaki 0.9.4` 要求 `<3.13`），**必须使用 `.venv` 的 Python 3.12**。
 
+> 可选依赖：`ffmpeg` 仅用于 mp3/opus/aac/wav/flac 转码与长文 jobs。缺失时服务仍可启动，
+> `/v1/audio/speech` 裸 PCM（听书 App 默认格式）与流式接口正常工作，转码/长文任务返回 503。
+
 ```bash
 cd ~/app/kokoro-tts-server
 
