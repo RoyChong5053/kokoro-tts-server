@@ -1,0 +1,18 @@
+# gt20 modeldeck entry (append under `entries:` in ~/.config/modeldeck/entries.yaml).
+    - id: kokoro-tts
+      name: Kokoro 82M TTS
+      aliases: [tts, speech, kokoro, kokoro-tts, kokoro-82m-v1.1-zh, tts-1]
+      script: /data/data/com.termux/files/home/LLM/kokoro-tts.sh
+      mode: server
+      host: 127.0.0.1
+      port: 11435
+      ready:
+        type: http
+        path: /healthz
+        pattern: '"status": "ok"'
+        timeout: 600
+      placement: cpu
+      ttl: 120
+      tags:
+        - tts
+        - speech

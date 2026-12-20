@@ -77,6 +77,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ├── voice_probe.py            声学特征/音色评分源码
 ├── bench2.py / diag*.py      历史诊断脚本
 ├── fetch_models.sh           重新下载模型资产
+├── deploy/                   各设备启动脚本 / modeldeck 片段 / one-api 渠道说明
 ├── systemd/                  d3180 历史部署单元
 └── PERF-INVESTIGATION.md     d3180 性能调研记录
 ```

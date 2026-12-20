@@ -1,0 +1,13 @@
+{
+  "name": "TTS-LOQ-CUDA",
+  "type": 50,
+  "status": 1,
+  "priority": 2,
+  "weight": 1,
+  "base_url": "http://192.168.10.1:12688",
+  "key": "<LOQ_MODELDECK_DECK_TOKEN>",
+  "models": "kokoro-tts,kokoro",
+  "model_mapping": "{\"kokoro\":\"kokoro-tts-cuda\",\"kokoro-tts\":\"kokoro-tts-cuda\"}",
+  "group": "default",
+  "config": "{\"auth_type\":\"personal_access_token\",\"api_format\":\"chat_completion\",\"local_model\":true,\"supported_endpoints\":[\"audio_speech\"]}"
+}

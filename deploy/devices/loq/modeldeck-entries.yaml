@@ -1,0 +1,54 @@
+# LOQ modeldeck entries (append under `entries:` in ~/.config/modeldeck/entries.yaml).
+# CPU entry keeps the shared aliases so existing clients and one-api CPU channels work.
+# CUDA entry is selected only by explicit upstream model `kokoro-tts-cuda`.
+    - id: kokoro-tts
+      name: Kokoro 82M TTS (CPU)
+      aliases:
+        - tts
+        - speech
+        - kokoro
+        - kokoro-tts
+        - kokoro-82m-v1.1-zh
+        - tts-1
+      script: /home/roychong/LLM/kokoro-tts.sh
+      mode: server
+      host: 127.0.0.1
+      port: 11440
+      ready:
+        type: http
+        path: /healthz
+        pattern: '"status": "ok"'
+        seconds: 0
+        timeout: 300
+      ttl: 120
+      placement: cpu
+      tags:
+        - tts
+        - speech
+    - id: kokoro-tts-cuda
+      name: Kokoro 82M TTS (CUDA)
+      script: /home/roychong/LLM/kokoro-tts-cuda.sh
+      mode: server
+      host: 127.0.0.1
+      port: 11441
+      ready:
+        type: http
+        path: /healthz
+        pattern: '"status": "ok"'
+        seconds: 0
+        timeout: 300
+      ttl: 120
+      placement: gpu
+      resources:
+        vram_mb: 1200
+        ram_mb: 1400
+      manual_resources: true
+      # If the RTX 4060 cannot fit this entry without displacing another
+      # model (e.g. VRAM is busy/reserved for an LLM), return 503 immediately
+      # so one-api falls back to the priority-1 CPU TTS channels.
+      on_no_fit: reject
+      evict_others: false
+      tags:
+        - tts
+        - speech
+        - cuda

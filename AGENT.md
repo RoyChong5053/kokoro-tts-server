@@ -528,3 +528,32 @@ watchdog hedge 超时主动 `disconnect()` 慢请求（报 `Socket closed`）、
     force-stop App 后 one-api 不再新增请求。
 - 注意：手机设置里的预读取是 30 分钟；缓冲暂停后的自动恢复目标是 5 分钟（可在
   `ReadingController.RESUME_BUFFER_MS` 调整），若 preload 设得小于 5 分钟则按 preload 目标。
+
+---
+
+## 6. 设备特调脚本归档与 LOQ CUDA 双入口（2026-12-20）
+
+- 仓库新增 `deploy/`：`deploy/README.md` 汇总全部设备参数；`deploy/devices/<device>/`
+  保存各设备实际运行的 `kokoro-tts.sh` 与 modeldeck `entries.yaml` 片段；
+  `deploy/one-api/kokoro-tts-cuda-channel.template.json` 是 m64 one-api 新渠道模板
+  （key 为占位符，不含任何真实 token）。
+- 调优差异：LOQ/gt20/lgv35 `--threads $(nproc --all)`；lgv35 额外 `KOKO_ORT_SPIN=1`；
+  m64 `--threads 2`；d3180 `OMP_NUM_THREADS=2 --threads 2 --nice 10`；mate10
+  `--threads 4`（cpuset 限制）；d3180 不做核显加速。
+- LOQ 双 entry：
+  - `kokoro-tts`（CPU，`~/LLM/kokoro-tts.sh`，11440）保留共享 alias，作为 one-api
+    priority 1 的 `TTS-LOQ` fallback。
+  - `kokoro-tts-cuda`（GPU，`~/LLM/kokoro-tts-cuda.sh`，11441）设置
+    `KOKO_ORT_EP=cuda`，`LD_LIBRARY_PATH=/opt/cuda/lib64:$HOME/.local/lib/kokoro-cuda`；
+    modeldeck `resources: {vram_mb: 1200, ram_mb: 1400}`、`manual_resources: true`、
+    `on_no_fit: reject`、`evict_others: false`。CUDA 实测冷启动约 4.6s，稳态约 0.29s，
+    显存约 1184 MiB（复用 `/opt/resolve/libs` 的 cuDNN 9.8，经专用软链目录暴露）。
+- modeldeck 新增 per-entry 策略字段 `on_no_fit: queue|reject` 与 `evict_others: false`
+  （默认行为不变；`evict_others: false` 则不为该 entry 驱逐其他空闲模型）。
+- m64 one-api 新增 priority 2 渠道 `TTS-LOQ-CUDA`：models `kokoro-tts,kokoro`，
+  model_mapping 把两者都映射到上游 `kokoro-tts-cuda`；当 LOQ modeldeck 因 VRAM 不足
+  返回 503 时 one-api 自动重试 priority 1 的 6 个 CPU TTS 渠道（80~85）。
+- one-api `relay/controller/audio.go` 修复：`/v1/audio/speech` 转发前按 model_mapping
+  改写 JSON body 的 `model` 字段（其余字段原样保留），否则 TTS 上游映射不生效。
+- 验证注意：one-api 重启前确认手机未在播放；查询渠道禁止 `select * from channels`
+  （包含 key）；modeldeck/one-api 日志与响应可能回显 token/key，必须过滤。
