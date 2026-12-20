@@ -8,7 +8,7 @@
 
 | 设备 | 系统 / 硬件 | 启动脚本（部署路径） | modeldeck entry / 端口 | 线程与特殊调优 | one-api channel（默认 CPU 池） |
 |---|---|---|---|---|---|
-| LOQ | CachyOS x86_64，Ryzen 7 7435HS 16T + RTX 4060 8G | `~/LLM/kokoro-tts.sh`（CPU）<br>`~/LLM/kokoro-tts-cuda.sh`（GPU） | `kokoro-tts` / 11440<br>`kokoro-tts-cuda` / 11441 | CPU/CUDA 均 `--threads $(nproc --all)`；CUDA 走 ONNX Runtime CUDA EP | 80 `TTS-LOQ`（CPU，priority 1，weight 8）+ priority 2 的 `TTS-LOQ-CUDA` |
+| LOQ | CachyOS x86_64，Ryzen 7 7435HS 16T + RTX 4060 8G | `~/LLM/kokoro-tts.sh`（CPU）<br>`~/LLM/kokoro-tts-cuda.sh`（GPU） | `kokoro-tts` / 11440<br>`kokoro-tts-cuda` / 11441 | CPU/CUDA 均 `--threads $(nproc --all)`；CUDA 走 ONNX Runtime CUDA EP | 80 `TTS-LOQ`（CPU，priority 1，weight 8）+ priority 2 的 `TTS-LOQ-CUDA`（503 自动回退 CPU） |
 | m64 | Ubuntu x86_64，Core2 Duo T9600 2T（同时跑 one-api + modeldeck） | `~/LLM/kokoro-tts.sh` | `kokoro-tts` / 11440 | `--threads 2`，`nice -n 10` | 81 `TTS-M64` |
 | d3180 | Kali x86_64，Celeron N3060 2T | `~/LLM/kokoro-tts.sh` | `kokoro-tts` / 11438 | `OMP_NUM_THREADS=2 --threads 2`，`nice -n 10`；**不用核显**（WebGPU/Vulkan 实测不可行） | 82 `TTS-D3180` |
 | gt20 | Termux aarch64 8T | `~/LLM/kokoro-tts.sh` | `kokoro-tts` / 11435 | `--threads $(nproc --all)` | 83 `TTS-GT20` |
@@ -45,14 +45,20 @@ CUDA 依赖（LOQ 本机已配置）：
 `kokoro-tts-cuda` entry 的调度配置（见 `devices/loq/modeldeck-entries.yaml`）：
 
 ```yaml
+tier: secondary              # 次级入口：不能驱逐 primary（LLM）
 resources: { vram_mb: 1200, ram_mb: 1400 }
 manual_resources: true       # 防止首跑采样偏低导致后续 OOM
 on_no_fit: reject            # 放不下就立即 503，不排队等待
 evict_others: false          # 不驱逐正在占用 GPU 的 LLM（VRAM 留给 LLM）
 ```
 
-这依赖 modeldeck 的按 entry 策略字段 `on_no_fit` 与 `evict_others`（2026-12-20 增加，
-默认行为仍是 `budgets.on_no_fit: queue` 且允许驱逐空闲模型）。
+CPU entry 同样标记为 `tier: secondary`，并设 `on_no_fit: reject`、`evict_others: false`
+（纯 CPU entry 不受 GPU VRAM 预算影响，只受 RAM 预算约束）。这依赖 modeldeck 的
+`tier`、按 entry 策略字段 `on_no_fit`、`evict_others` 与 `POST /api/release`
+（2026-12-20 增加；默认行为仍是 `budgets.on_no_fit: queue` 且允许驱逐空闲模型）。
+LLM/primary 默认不会被 secondary 请求驱逐，除非该 primary 显式设置了
+`evict_after_idle_s` 且空闲超时。详见 modeldeck `README.md` 的 “Tiers: primary vs
+secondary” 一节。
 
 ## one-api 渠道与自动回退（m64）
 
@@ -78,10 +84,43 @@ evict_others: false          # 不驱逐正在占用 GPU 的 LLM（VRAM 留给 L
 | models | `kokoro-tts,kokoro` |
 | model_mapping | `{"kokoro":"kokoro-tts-cuda","kokoro-tts":"kokoro-tts-cuda"}` |
 | group | `default` |
-| config | `{"auth_type":"personal_access_token","api_format":"chat_completion","local_model":true,"supported_endpoints":["audio_speech"]}` |
+| config | `{"auth_type":"personal_access_token","api_format":"chat_completion","supported_endpoints":["audio_speech"],"relay_timeout_sec":120}` |
 
 CPU 渠道 80~85 保持 priority 1（80 LOQ weight 8、81 m64 1、82 d3180 1、83 gt20 5、
-84 lgv35 4、85 mate10 1）。`local_model: true` 保证 503 不会自动停用渠道。
+84 lgv35 4、85 mate10 1）。CUDA 渠道**不加** `local_model: true`：modeldeck 放不下时
+返回 503，one-api 会先短暂 suspend 该 ability 并立即重试 CPU 渠道；连续失败达到阈值后
+走现有 auto-disable，随后由每小时探活测试自动恢复（`AutomaticEnableChannelEnabled` +
+`CHANNEL_TEST_FREQUENCY=60`）。`relay_timeout_sec: 120` 覆盖该渠道的上游总超时。
+
+### LOQ embedding / rerank 的 GPU 档位与四级优先级
+
+LOQ 的 6 个 jina entry（`~/.config/modeldeck/entries.yaml`）全部标记为
+`tier: secondary`、`on_no_fit: reject`、`evict_others: false`，并为每个 entry 固定
+`resources` 与 `manual_resources: true`：
+
+| entry id | 脚本 / 端口 | 资源（vram / ram MB） | 用途 |
+|---|---|---|---|
+| `jina-v5-embed` | `jina-v5-embed.sh` / 11436 | 300 / 700 | 全量 GPU embedding（p4） |
+| `jina-v5-embed-low-vram-gpu` | `jina-v5-embed-low-VRAM-GPU.sh` / 11443 | 165 / 800 | low-vram（`-ngl 0`）embedding（p3） |
+| `jina-v5-embed-cpu` | `jina-v5-embed-CPU.sh` / 11536 | 0 / 380 | LOQ CPU embedding（p2） |
+| `jina-rerank` | `jina-rerank.sh` / 11437 | 240 / 950 | 全量 GPU reranker（p4） |
+| `jina-rerank-low-vram-gpu` | `jina-rerank-low-VRAM-GPU.sh` / 11444 | 140 / 950 | low-vram（`-ngl 0`）reranker（p3） |
+| `jina-rerank-cpu` | `jina-rerank-CPU.sh` / 11537 | 0 / 520 | LOQ CPU reranker（p2） |
+
+m64 one-api 的对应渠道（priority 从高到低，key 不写入仓库）：
+
+| 模型 | priority 4 | priority 3 | priority 2 | priority 1 |
+|---|---|---|---|---|
+| embedding | 88 `Embedding-LOQ-GPU-FULL` → `jina-v5-embed` | 74 `Embedding-LOQ-LowVRAM` → `jina-v5-embed-low-vram-gpu` | 77 `Embedding-LOQ-CPU` → `jina-v5-embed-cpu` | 43/44/48/51/58 等其他设备 CPU |
+| reranker | 89 `Reranker-LOQ-GPU-FULL` → `jina-rerank` | 73 `Reranker-LOQ-LowVRAM` → `jina-rerank-low-vram-gpu` | 79 `Reranker-LOQ-CPU` → `jina-rerank-cpu` | 43/49/50/56 等其他设备 CPU |
+
+- 旧“no-vram”入口已重命名为 low-vram，脚本参数仅改名，仍保留 `-ngl 0` 与独立优先级层。
+- GPU 渠道不加 `local_model: true`；VRAM 不够时 modeldeck 立即返回 503（不排队），
+  one-api 依次回退到下一级渠道。CPU 渠道同样设 `relay_timeout_sec: 120`。
+- 需要立即腾出显存时，可点 modeldeck WebUI 顶部 **Release VRAM**（调用
+  `POST /api/release {"include_pinned":true}`），只停止空闲 entry，不打断在途请求。
+- 备份：m64 `~/app/one-api/data/one-api.db.bak-20261220-sched`；LOQ
+  `~/.config/modeldeck/entries.yaml.bak-20261220-sched`、`~/LLM/backup-20261220-sched/`。
 
 **one-api 代码修正**：`relay/controller/audio.go` 之前只把映射后的模型名用于日志/计费，
 转发 `/v1/audio/speech` 时仍原样发送请求体里的 `model`，导致 `model_mapping` 对 TTS

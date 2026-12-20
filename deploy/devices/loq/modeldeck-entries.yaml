@@ -25,6 +25,9 @@
       tags:
         - tts
         - speech
+      tier: secondary
+      on_no_fit: reject
+      evict_others: false
     - id: kokoro-tts-cuda
       name: Kokoro 82M TTS (CUDA)
       script: /home/roychong/LLM/kokoro-tts-cuda.sh
@@ -43,6 +46,7 @@
         vram_mb: 1200
         ram_mb: 1400
       manual_resources: true
+      tier: secondary
       # If the RTX 4060 cannot fit this entry without displacing another
       # model (e.g. VRAM is busy/reserved for an LLM), return 503 immediately
       # so one-api falls back to the priority-1 CPU TTS channels.
