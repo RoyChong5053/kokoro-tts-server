@@ -451,7 +451,9 @@ class Engine:
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         # ORT 默认让线程自旋等活，在共用的机器上白烧 CPU；关掉更友好
-        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        # 但个别设备（lgv35）实测自旋反而快 ~27%，可用 KOKO_ORT_SPIN=1 打开
+        opts.add_session_config_entry("session.intra_op.allow_spinning",
+                                      os.environ.get("KOKO_ORT_SPIN", "0"))
 
         session = ort.InferenceSession(
             self.args.model, sess_options=opts, providers=["CPUExecutionProvider"]
