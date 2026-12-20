@@ -455,9 +455,27 @@ class Engine:
         opts.add_session_config_entry("session.intra_op.allow_spinning",
                                       os.environ.get("KOKO_ORT_SPIN", "0"))
 
-        session = ort.InferenceSession(
-            self.args.model, sess_options=opts, providers=["CPUExecutionProvider"]
-        )
+        # 默认只用 CPU；带 CUDA 显卡的设备可设 KOKO_ORT_EP=cuda 走 GPU，
+        # 失败时自动回退 CPU，避免服务起不来。
+        ep = os.environ.get("KOKO_ORT_EP", "cpu").strip().lower()
+        if ep == "cuda":
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        else:
+            if ep != "cpu":
+                log.warning("未知 KOKO_ORT_EP=%r，按 CPU 处理", ep)
+            providers = ["CPUExecutionProvider"]
+        try:
+            session = ort.InferenceSession(
+                self.args.model, sess_options=opts, providers=providers
+            )
+        except Exception as exc:
+            if ep != "cuda":
+                raise
+            log.warning("CUDAExecutionProvider 初始化失败，回退 CPU：%s", exc)
+            session = ort.InferenceSession(
+                self.args.model, sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+        log.info("ORT providers: %s", session.get_providers())
         session._model_path = self.args.model          # Kokoro.from_session 要用
         self.kokoro = Kokoro.from_session(
             session, self.args.voices, vocab_config=self.args.vocab
